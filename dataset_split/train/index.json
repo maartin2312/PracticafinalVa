@@ -1,0 +1,186 @@
+{
+  "subset_name": "train (36 images)",
+  "size": 36,
+  "source": "REFUGE train split - full-size images and masks",
+  "seed": 42,
+  "g0002": {
+    "id": "g0002",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0003": {
+    "id": "g0003",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0008": {
+    "id": "g0008",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0009": {
+    "id": "g0009",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0013": {
+    "id": "g0013",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0014": {
+    "id": "g0014",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0015": {
+    "id": "g0015",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0016": {
+    "id": "g0016",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0017": {
+    "id": "g0017",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0018": {
+    "id": "g0018",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0021": {
+    "id": "g0021",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0023": {
+    "id": "g0023",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0024": {
+    "id": "g0024",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0026": {
+    "id": "g0026",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0029": {
+    "id": "g0029",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0034": {
+    "id": "g0034",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0035": {
+    "id": "g0035",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0036": {
+    "id": "g0036",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "n0022": {
+    "id": "n0022",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0023": {
+    "id": "n0023",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0074": {
+    "id": "n0074",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0113": {
+    "id": "n0113",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0138": {
+    "id": "n0138",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0142": {
+    "id": "n0142",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0163": {
+    "id": "n0163",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0205": {
+    "id": "n0205",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0206": {
+    "id": "n0206",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0223": {
+    "id": "n0223",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0230": {
+    "id": "n0230",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0237": {
+    "id": "n0237",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0249": {
+    "id": "n0249",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0253": {
+    "id": "n0253",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0293": {
+    "id": "n0293",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0313": {
+    "id": "n0313",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0345": {
+    "id": "n0345",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0360": {
+    "id": "n0360",
+    "label": 0,
+    "label_text": "normal"
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "subset_name": "test (14 images)",
+  "size": 14,
+  "source": "REFUGE train split - full-size images and masks",
+  "seed": 42,
+  "g0001": {
+    "id": "g0001",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0004": {
+    "id": "g0004",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0007": {
+    "id": "g0007",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0010": {
+    "id": "g0010",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0011": {
+    "id": "g0011",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0032": {
+    "id": "g0032",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "g0037": {
+    "id": "g0037",
+    "label": 1,
+    "label_text": "glaucoma"
+  },
+  "n0013": {
+    "id": "n0013",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0127": {
+    "id": "n0127",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0148": {
+    "id": "n0148",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0196": {
+    "id": "n0196",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0210": {
+    "id": "n0210",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0251": {
+    "id": "n0251",
+    "label": 0,
+    "label_text": "normal"
+  },
+  "n0349": {
+    "id": "n0349",
+    "label": 0,
+    "label_text": "normal"
+  }
+}
