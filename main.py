@@ -1,7 +1,9 @@
-"""Pipeline actual sobre la ROI del disco optico (train):
-1. Localizacion aproximada del disco optico y recorte de ROI.
+"""Pipeline de localizacion y segmentacion del disco optico (Practica 2 - VA):
+1. Localizacion aproximada del disco optico por umbralizacion de intensidad y recorte de ROI.
 2. Extraccion del canal R y deteccion de venas mediante Black-Hat sobre G.
-3. Limpieza selectiva de venas en R y comparacion frente al ground truth.
+3. Limpieza selectiva de venas en R (cierre morfologico k=41) y relleno del borde negro FOV.
+4. Recentrado y radio inicial adaptativo mediante Otsu morfologico con validacion anatomica.
+5. Segmentacion del disco optico completo mediante Snake (Fuera, w_line=-12) y comparacion con GT.
 
 Uso:
     python main.py
@@ -12,6 +14,7 @@ from pathlib import Path
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
+from skimage.segmentation import active_contour
 
 
 # --- Parametros ajustables ---
@@ -20,30 +23,55 @@ IMAGE_PATH = Path(f"dataset_split/train/Images/{IMAGE_ID}.jpg")
 MASK_PATH = Path(f"dataset_split/train/Masks/{IMAGE_ID}.png")
 ROI_SIZE = 600  # Tamano de la ROI cuadrada en pixeles
 
-GAUSSIAN_KSIZE = 101  # Tamano impar del filtro gaussiano para suavizar brillos pequenos
-GAUSSIAN_SIGMA = 25  # Desviacion tipica del filtro gaussiano
-FRACCION_UMBRAL_INTENSIDAD = 0.90  # Umbral de intensidad relativo al maximo (90%)
+# Localizacion inicial del disco (umbralizacion por intensidad en escala de grises)
+GAUSSIAN_KSIZE = 101
+GAUSSIAN_SIGMA = 25
+FRACCION_UMBRAL_INTENSIDAD = 0.90
 
-K_CLOSE = 41  # Tamano del kernel eliptico para cerrar venas en R (cierre selectivo)
-K_BLACKHAT = 21  # Tamano del kernel eliptico para detectar venas en G
+# Deteccion y limpieza selectiva de venas
+K_BLACKHAT = 21       # Kernel eliptico para Black-Hat sobre el canal G
 PERCENTIL_VENAS = 90  # Percentil para umbralizar la mascara de venas
+K_CLOSE = 41          # Kernel eliptico para cerrar venas en R
+
+# Relleno del borde negro del campo de vision (FOV)
+FOV_UMBRAL_NEGRO = 5  # Pixeles <= 5 se consideran fuera del ojo (fondo negro FOV)
+FOV_DILATE_KSIZE = 9  # Dilatacion para eliminar tambien la franja de transicion
+
+# Recentrado adaptativo con Otsu morfologico (con validacion anatomica)
+OTSU_BLUR_KSIZE = 21
+OTSU_MORPH_KSIZE = 15
+OTSU_AREA_MIN = 5000
+OTSU_RADIO_MIN = 90.0
+OTSU_RADIO_MAX = 195.0
+OTSU_SHIFT_MAX = 80.0
+SNAKE_MARGEN_RADIO = 25.0  # Margen exterior respecto al radio estimado por Otsu
+SNAKE_RADIO_MIN = 155.0
+SNAKE_RADIO_MAX = 215.0
+SNAKE_RADIO_DEFAULT = 205.0
+
+# Modelo deformable (Snake de Kass contrayendo desde fuera)
+SNAKE_N_PUNTOS = 120
+SNAKE_BLUR_SIGMA = 10
+SNAKE_ALPHA = 0.002   # Elasticidad (contraccion suave)
+SNAKE_BETA = 25.0     # Rigidez (curva suave y ovalada)
+SNAKE_W_LINE = -12.0  # Repulsion frente al interior brillante (evita colarse a la copa)
+SNAKE_W_EDGE = 300.0  # Atraccion al gradiente del borde del disco
+SNAKE_GAMMA = 0.01
+SNAKE_MAX_ITER = 400
 
 
 def localizar_disco_optico(imagen_rgb: np.ndarray) -> tuple[int, int]:
     """Estima el centro (cx, cy) del disco optico mediante umbralizacion por intensidad."""
-    # Usamos la intensidad en escala de grises (evita reflejos rojizos/naranjas del canal R)
     intensidad = cv2.cvtColor(imagen_rgb, cv2.COLOR_RGB2GRAY)
     intensidad_suavizada = cv2.GaussianBlur(
         intensidad, (GAUSSIAN_KSIZE, GAUSSIAN_KSIZE), sigmaX=GAUSSIAN_SIGMA
     )
 
-    # Umbralizacion por intensidad respecto al brillo maximo de la imagen suavizada
     umbral_intensidad = float(intensidad_suavizada.max()) * FRACCION_UMBRAL_INTENSIDAD
     _, mascara_brillo = cv2.threshold(
         intensidad_suavizada, umbral_intensidad, 255, cv2.THRESH_BINARY
     )
 
-    # Seleccionamos la componente conexa que contiene el pico de mayor intensidad
     num_labels, labels, _, centroids = cv2.connectedComponentsWithStats(mascara_brillo)
     if num_labels <= 1:
         cy, cx = np.unravel_index(
@@ -81,20 +109,141 @@ def limpiar_venas_selectivo(
     return resultado
 
 
-def main() -> None:
-    # 1. Cargar imagen RGB y su mascara real (ground truth)
-    imagen_bgr = cv2.imread(str(IMAGE_PATH), cv2.IMREAD_COLOR)
-    if imagen_bgr is None:
-        raise FileNotFoundError(f"No se pudo cargar la imagen: {IMAGE_PATH}")
+def rellenar_borde_fov(canal: np.ndarray) -> np.ndarray:
+    """Rellena los pixeles negros fuera del ojo (FOV) con la mediana de la retina valida.
 
-    mascara_gt = cv2.imread(str(MASK_PATH), cv2.IMREAD_GRAYSCALE)
-    if mascara_gt is None:
-        raise FileNotFoundError(f"No se pudo cargar la mascara: {MASK_PATH}")
+    Evita que el salto brusco de 0 a retina genere un borde artificial que atraiga al Snake.
+    """
+    mascara_fov = canal <= FOV_UMBRAL_NEGRO
+    if not np.any(mascara_fov):
+        return canal.copy()
 
-    imagen_rgb = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2RGB)
+    kernel = np.ones((FOV_DILATE_KSIZE, FOV_DILATE_KSIZE), dtype=np.uint8)
+    mascara_fov_dil = cv2.dilate(mascara_fov.astype(np.uint8), kernel) > 0
+    validos = canal[~mascara_fov_dil]
+    if validos.size == 0:
+        return canal.copy()
+
+    salida = canal.copy()
+    salida[mascara_fov_dil] = int(np.median(validos))
+    return salida
+
+
+def estimar_inicializacion_disco(
+    r_sin_fov: np.ndarray, centro_roi: tuple[int, int]
+) -> tuple[float, float, float, np.ndarray, bool]:
+    """Recalcula el centro y radio inicial del disco usando Otsu sobre r_limpio sin venas.
+
+    Aplica validacion anatomica (tamano y desplazamiento razonables): si Otsu se fusiona
+    con el fondo por iluminacion irregular, mantiene el centro de la ROI y radio por defecto.
+    """
+    r_suave = cv2.GaussianBlur(r_sin_fov, (OTSU_BLUR_KSIZE, OTSU_BLUR_KSIZE), sigmaX=5)
+    _, mask_otsu = cv2.threshold(r_suave, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    k_morph = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (OTSU_MORPH_KSIZE, OTSU_MORPH_KSIZE)
+    )
+    mask_otsu = cv2.morphologyEx(mask_otsu, cv2.MORPH_OPEN, k_morph)
+    mask_otsu = cv2.morphologyEx(mask_otsu, cv2.MORPH_CLOSE, k_morph)
+
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask_otsu)
+    rcx, rcy = float(centro_roi[0]), float(centro_roi[1])
+
+    if num_labels <= 1:
+        return rcx, rcy, SNAKE_RADIO_DEFAULT, mask_otsu, False
+
+    candidatos = [
+        lbl for lbl in range(1, num_labels) if stats[lbl, cv2.CC_STAT_AREA] >= OTSU_AREA_MIN
+    ]
+    if not candidatos:
+        candidatos = list(range(1, num_labels))
+
+    mejor = min(
+        candidatos,
+        key=lambda lbl: float(np.hypot(centroids[lbl][0] - rcx, centroids[lbl][1] - rcy)),
+    )
+    cx_d, cy_d = float(centroids[mejor][0]), float(centroids[mejor][1])
+    r_eq = float(np.sqrt(stats[mejor, cv2.CC_STAT_AREA] / np.pi))
+    desplazamiento = float(np.hypot(cx_d - rcx, cy_d - rcy))
+
+    if OTSU_RADIO_MIN <= r_eq <= OTSU_RADIO_MAX and desplazamiento <= OTSU_SHIFT_MAX:
+        r_init = float(np.clip(r_eq + SNAKE_MARGEN_RADIO, SNAKE_RADIO_MIN, SNAKE_RADIO_MAX))
+        return cx_d, cy_d, r_init, mask_otsu, True
+
+    return rcx, rcy, SNAKE_RADIO_DEFAULT, mask_otsu, False
+
+
+def segmentar_disco_snake(
+    r_limpio: np.ndarray, centro_roi: tuple[int, int]
+) -> dict:
+    """Segmenta el disco entero mediante relleno FOV + recentrado validado + Snake (w=-12)."""
+    alto, ancho = r_limpio.shape
+
+    # 1. Rellenar pixeles negros del borde FOV
+    r_sin_fov = rellenar_borde_fov(r_limpio)
+
+    # 2. Recentrar el circulo inicial y adaptar su radio mediante Otsu validado
+    cx_d, cy_d, r_init, mask_otsu, recentrado_ok = estimar_inicializacion_disco(
+        r_sin_fov, centro_roi
+    )
+
+    # 3. Normalizar y suavizar para obtener el campo de bordes del Snake
+    r_norm = cv2.normalize(r_sin_fov.astype(np.float32), None, 0.0, 1.0, cv2.NORM_MINMAX)
+    r_suave = np.clip(cv2.GaussianBlur(r_norm, (0, 0), sigmaX=SNAKE_BLUR_SIGMA), 0.0, 1.0)
+
+    angulos = np.linspace(0, 2 * np.pi, SNAKE_N_PUNTOS, endpoint=False)
+    init = np.column_stack([
+        np.clip(cy_d + r_init * np.sin(angulos), 5, alto - 6),
+        np.clip(cx_d + r_init * np.cos(angulos), 5, ancho - 6),
+    ])
+
+    snake = active_contour(
+        r_suave,
+        init,
+        alpha=SNAKE_ALPHA,
+        beta=SNAKE_BETA,
+        w_line=SNAKE_W_LINE,
+        w_edge=SNAKE_W_EDGE,
+        gamma=SNAKE_GAMMA,
+        max_num_iter=SNAKE_MAX_ITER,
+        boundary_condition="periodic",
+    )
+
+    # Rellenamos el disco entero con valor 1 (gris en escala vmin=0, vmax=2 del Ground Truth)
+    mascara_disco = np.zeros((alto, ancho), dtype=np.uint8)
+    pts_xy = np.round(snake[:, ::-1]).astype(np.int32)
+    cv2.fillPoly(mascara_disco, [pts_xy], 1)
+
+    return {
+        "r_sin_fov": r_sin_fov,
+        "mask_otsu": mask_otsu,
+        "centro_init": (cx_d, cy_d),
+        "r_init": r_init,
+        "recentrado_ok": recentrado_ok,
+        "init": init,
+        "snake": snake,
+        "mascara_disco": mascara_disco,
+    }
+
+
+def calcular_dice_iou(pred_mask: np.ndarray, gt_mask: np.ndarray) -> tuple[float, float]:
+    """Calcula Dice e IoU entre dos mascaras binarias del disco."""
+    pred = pred_mask > 0
+    gt = gt_mask > 0
+    interseccion = np.logical_and(pred, gt).sum()
+    union = np.logical_or(pred, gt).sum()
+    suma = pred.sum() + gt.sum()
+
+    dice = (2.0 * interseccion / suma) if suma > 0 else 0.0
+    iou = (interseccion / union) if union > 0 else 0.0
+    return float(dice), float(iou)
+
+
+def ejecutar_pipeline_disco(imagen_rgb: np.ndarray) -> dict:
+    """Ejecuta el pipeline completo de localizacion y segmentacion del disco sobre una imagen RGB."""
     canal_r, canal_g, _ = cv2.split(imagen_rgb)
 
-    # 2. Localizar disco optico por umbralizacion de intensidad y recortar ROI
+    # Localizacion aproximada del disco y recorte de ROI
     cx, cy = localizar_disco_optico(imagen_rgb)
     alto, ancho = canal_r.shape
     x1, y1, x2, y2 = calcular_limites_roi(cx, cy, alto, ancho, ROI_SIZE)
@@ -106,42 +255,101 @@ def main() -> None:
     roi_rgb = imagen_rgb[y1:y2, x1:x2]
     roi_r = canal_r[y1:y2, x1:x2]
     roi_g = canal_g[y1:y2, x1:x2]
-    roi_gt = mascara_gt[y1:y2, x1:x2]
 
-    # 3. Detectar venas con Black-Hat sobre G y limpiarlas selectivamente en R
+    # Deteccion de venas con Black-Hat sobre G y limpieza selectiva en R
     kernel_bh = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (K_BLACKHAT, K_BLACKHAT))
     blackhat_g = cv2.morphologyEx(roi_g, cv2.MORPH_BLACKHAT, kernel_bh)
-    umbral_venas = np.percentile(blackhat_g, PERCENTIL_VENAS)
-    mascara_venas = (blackhat_g > umbral_venas).astype(np.uint8) * 255
-
+    mascara_venas = (blackhat_g > np.percentile(blackhat_g, PERCENTIL_VENAS)).astype(np.uint8) * 255
     r_limpio = limpiar_venas_selectivo(roi_r, mascara_venas, ksize=K_CLOSE)
 
-    # 4. Unico plot con todos los pasos hasta ahora y el Ground Truth al lado
-    fig, axes = plt.subplots(2, 3, figsize=(15, 10))
-    fig.suptitle(f"Pipeline actual vs Ground Truth ({IMAGE_PATH.name})", fontsize=14)
+    # Segmentacion del disco entero con relleno FOV + recentrado validado + Snake (w=-12)
+    centro_en_roi = (cx - x1, cy - y1)
+    res_snake = segmentar_disco_snake(r_limpio, centro_en_roi)
 
-    axes[0, 0].imshow(imagen_con_roi)
+    return {
+        "centro_img": (cx, cy),
+        "roi_box": (x1, y1, x2, y2),
+        "imagen_con_roi": imagen_con_roi,
+        "roi_rgb": roi_rgb,
+        "roi_r": roi_r,
+        "roi_g": roi_g,
+        "mascara_venas": mascara_venas,
+        "r_limpio": r_limpio,
+        **res_snake,
+    }
+
+
+def main() -> None:
+    imagen_bgr = cv2.imread(str(IMAGE_PATH), cv2.IMREAD_COLOR)
+    if imagen_bgr is None:
+        raise FileNotFoundError(f"No se pudo cargar la imagen: {IMAGE_PATH}")
+
+    mascara_gt = cv2.imread(str(MASK_PATH), cv2.IMREAD_GRAYSCALE)
+    if mascara_gt is None:
+        raise FileNotFoundError(f"No se pudo cargar la mascara: {MASK_PATH}")
+
+    imagen_rgb = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2RGB)
+    res = ejecutar_pipeline_disco(imagen_rgb)
+
+    x1, y1, x2, y2 = res["roi_box"]
+    roi_gt = mascara_gt[y1:y2, x1:x2]
+    dice, iou = calcular_dice_iou(res["mascara_disco"], roi_gt >= 1)
+
+    estado_rec = "Otsu validado" if res["recentrado_ok"] else "centro ROI (fallback)"
+    print(
+        f"{IMAGE_PATH.name} | Init: {estado_rec} (r={res['r_init']:.0f}px) | "
+        f"Disco Snake (w={SNAKE_W_LINE:.0f}) -> Dice={dice:.3f}, IoU={iou:.3f}"
+    )
+
+    # Visualizaciones intermedias
+    vis_otsu = cv2.cvtColor(res["mask_otsu"], cv2.COLOR_GRAY2RGB)
+    cx_i, cy_i = int(round(res["centro_init"][0])), int(round(res["centro_init"][1]))
+    cv2.circle(vis_otsu, (cx_i, cy_i), radius=8, color=(255, 60, 60), thickness=-1)
+    cv2.circle(
+        vis_otsu, (cx_i, cy_i), radius=int(round(res["r_init"])), color=(255, 60, 60), thickness=2
+    )
+
+    r_con_snake = cv2.cvtColor(res["r_sin_fov"], cv2.COLOR_GRAY2RGB)
+    pts_init = np.round(res["init"][:, ::-1]).astype(np.int32)
+    pts_final = np.round(res["snake"][:, ::-1]).astype(np.int32)
+    cv2.polylines(r_con_snake, [pts_init], isClosed=True, color=(255, 60, 60), thickness=2)
+    cv2.polylines(r_con_snake, [pts_final], isClosed=True, color=(0, 255, 0), thickness=3)
+
+    # Plot unico paso por paso (3x3) con el disco en gris y el Ground Truth al lado
+    fig, axes = plt.subplots(3, 3, figsize=(15, 14))
+    fig.suptitle(f"Pipeline paso a paso — Segmentación del disco ({IMAGE_PATH.name})", fontsize=15)
+
+    axes[0, 0].imshow(res["imagen_con_roi"])
     axes[0, 0].set_title("1. Localización disco y ROI")
 
-    axes[0, 1].imshow(roi_rgb)
+    axes[0, 1].imshow(res["roi_rgb"])
     axes[0, 1].set_title("2. ROI Original RGB")
 
-    axes[0, 2].imshow(roi_r, cmap="gray")
+    axes[0, 2].imshow(res["roi_r"], cmap="gray")
     axes[0, 2].set_title("3. ROI Canal R")
 
-    axes[1, 0].imshow(mascara_venas, cmap="gray")
+    axes[1, 0].imshow(res["mascara_venas"], cmap="gray")
     axes[1, 0].set_title(f"4. Máscara de venas (Black-Hat G, k={K_BLACKHAT})")
 
-    axes[1, 1].imshow(r_limpio, cmap="gray")
-    axes[1, 1].set_title(f"5. Canal R limpio (cierre selectivo k={K_CLOSE})")
+    axes[1, 1].imshow(res["r_sin_fov"], cmap="gray")
+    axes[1, 1].set_title(f"5. Canal R limpio (k={K_CLOSE}) + relleno FOV")
 
-    axes[1, 2].imshow(roi_gt, cmap="gray", vmin=0, vmax=2)
-    axes[1, 2].set_title(f"6. Mask real ({MASK_PATH.name} - Ground Truth)")
+    axes[1, 2].imshow(vis_otsu)
+    axes[1, 2].set_title(f"6. Inicialización ({estado_rec}, r={res['r_init']:.0f}px)")
+
+    axes[2, 0].imshow(r_con_snake)
+    axes[2, 0].set_title(f"7. Snake Fuera (w={SNAKE_W_LINE:.0f}, rojo→verde)")
+
+    axes[2, 1].imshow(res["mascara_disco"], cmap="gray", vmin=0, vmax=2)
+    axes[2, 1].set_title(f"8. Disco en gris (Dice={dice:.3f}, IoU={iou:.3f})")
+
+    axes[2, 2].imshow(roi_gt, cmap="gray", vmin=0, vmax=2)
+    axes[2, 2].set_title(f"9. Mask real ({MASK_PATH.name} - Ground Truth)")
 
     for ax in axes.flat:
         ax.axis("off")
 
-    plt.tight_layout()
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
     plt.show()
 
 
