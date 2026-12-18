@@ -15,28 +15,48 @@ import numpy as np
 
 
 # --- Parametros ajustables ---
-IMAGE_ID = "g0002"
+IMAGE_ID = "g0017"
 IMAGE_PATH = Path(f"dataset_split/train/Images/{IMAGE_ID}.jpg")
 MASK_PATH = Path(f"dataset_split/train/Masks/{IMAGE_ID}.png")
-ROI_SIZE = 600          # Tamano de la ROI cuadrada en pixeles
+ROI_SIZE = 600  # Tamano de la ROI cuadrada en pixeles
 
-GAUSSIAN_KSIZE = 151    # Tamano impar del filtro gaussiano para localizar el disco
-GAUSSIAN_SIGMA = 40     # Desviacion tipica del filtro gaussiano
-PERCENTIL_DISCO = 99.5  # Percentil de pixeles mas brillantes para el centro del disco
+GAUSSIAN_KSIZE = 101  # Tamano impar del filtro gaussiano para suavizar brillos pequenos
+GAUSSIAN_SIGMA = 25  # Desviacion tipica del filtro gaussiano
+FRACCION_UMBRAL_INTENSIDAD = 0.90  # Umbral de intensidad relativo al maximo (90%)
 
-K_CLOSE = 21            # Tamano del kernel eliptico para cerrar venas en R
-K_BLACKHAT = 21         # Tamano del kernel eliptico para detectar venas en G
-PERCENTIL_VENAS = 90    # Percentil para umbralizar la mascara de venas
+K_CLOSE = 41  # Tamano del kernel eliptico para cerrar venas en R (cierre selectivo)
+K_BLACKHAT = 21  # Tamano del kernel eliptico para detectar venas en G
+PERCENTIL_VENAS = 90  # Percentil para umbralizar la mascara de venas
 
 
-def localizar_disco_optico(canal_r: np.ndarray) -> tuple[int, int]:
-    """Estima el centro aproximado (cx, cy) del disco optico usando el canal R suavizado."""
-    r_suavizado = cv2.GaussianBlur(
-        canal_r, (GAUSSIAN_KSIZE, GAUSSIAN_KSIZE), sigmaX=GAUSSIAN_SIGMA
+def localizar_disco_optico(imagen_rgb: np.ndarray) -> tuple[int, int]:
+    """Estima el centro (cx, cy) del disco optico mediante umbralizacion por intensidad."""
+    # Usamos la intensidad en escala de grises (evita reflejos rojizos/naranjas del canal R)
+    intensidad = cv2.cvtColor(imagen_rgb, cv2.COLOR_RGB2GRAY)
+    intensidad_suavizada = cv2.GaussianBlur(
+        intensidad, (GAUSSIAN_KSIZE, GAUSSIAN_KSIZE), sigmaX=GAUSSIAN_SIGMA
     )
-    umbral_brillo = np.percentile(r_suavizado, PERCENTIL_DISCO)
-    ys, xs = np.where(r_suavizado >= umbral_brillo)
-    return int(round(xs.mean())), int(round(ys.mean()))
+
+    # Umbralizacion por intensidad respecto al brillo maximo de la imagen suavizada
+    umbral_intensidad = float(intensidad_suavizada.max()) * FRACCION_UMBRAL_INTENSIDAD
+    _, mascara_brillo = cv2.threshold(
+        intensidad_suavizada, umbral_intensidad, 255, cv2.THRESH_BINARY
+    )
+
+    # Seleccionamos la componente conexa que contiene el pico de mayor intensidad
+    num_labels, labels, _, centroids = cv2.connectedComponentsWithStats(mascara_brillo)
+    if num_labels <= 1:
+        cy, cx = np.unravel_index(
+            np.argmax(intensidad_suavizada), intensidad_suavizada.shape
+        )
+        return int(cx), int(cy)
+
+    mejor_label = max(
+        range(1, num_labels),
+        key=lambda lbl: float(intensidad_suavizada[labels == lbl].max()),
+    )
+    cx, cy = centroids[mejor_label]
+    return int(round(cx)), int(round(cy))
 
 
 def calcular_limites_roi(
@@ -74,8 +94,8 @@ def main() -> None:
     imagen_rgb = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2RGB)
     canal_r, canal_g, _ = cv2.split(imagen_rgb)
 
-    # 2. Localizar disco optico y recortar ROI
-    cx, cy = localizar_disco_optico(canal_r)
+    # 2. Localizar disco optico por umbralizacion de intensidad y recortar ROI
+    cx, cy = localizar_disco_optico(imagen_rgb)
     alto, ancho = canal_r.shape
     x1, y1, x2, y2 = calcular_limites_roi(cx, cy, alto, ancho, ROI_SIZE)
 
