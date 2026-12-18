@@ -1,20 +1,24 @@
-"""Pipeline de localizacion y segmentacion del disco optico (Practica 2 - VA):
+"""Pipeline de localización y segmentación del disco óptico y la copa.
 1. Localizacion aproximada del disco optico por umbralizacion de intensidad y recorte de ROI.
 2. Extraccion del canal R y deteccion de venas mediante Black-Hat sobre G.
 3. Limpieza selectiva de venas en R (cierre morfologico k=41) y relleno del borde negro FOV.
 4. Recentrado y radio inicial adaptativo mediante Otsu morfologico con validacion anatomica.
-5. Segmentacion del disco optico completo mediante Snake (Fuera, w_line=-12) y comparacion con GT.
+5. Segmentación del disco mediante snake exterior.
+6. Segmentación de la copa mediante Otsu en verde, recentrado y ajuste elíptico.
 
 Uso:
     python main.py
 """
 
+import argparse
 from pathlib import Path
 
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 from skimage.segmentation import active_contour
+
+from segmentacion_copa import cdr_vertical, segmentar_copa
 
 
 # --- Parametros ajustables ---
@@ -173,41 +177,42 @@ def estimar_inicializacion_disco(
     return rcx, rcy, SNAKE_RADIO_DEFAULT, mask_otsu, False
 
 
+def deformar_snake(
+    r_sin_fov: np.ndarray, init: np.ndarray, *, w_line: float = SNAKE_W_LINE
+) -> np.ndarray:
+    """Ajusta una curva inicial cerrada al canal rojo preprocesado."""
+    r_norm = cv2.normalize(r_sin_fov.astype(np.float32), None, 0.0, 1.0, cv2.NORM_MINMAX)
+    r_suave = np.clip(cv2.GaussianBlur(r_norm, (0, 0), sigmaX=SNAKE_BLUR_SIGMA), 0.0, 1.0)
+    return active_contour(
+        r_suave,
+        init,
+        alpha=SNAKE_ALPHA,
+        beta=SNAKE_BETA,
+        w_line=w_line,
+        w_edge=SNAKE_W_EDGE,
+        gamma=SNAKE_GAMMA,
+        max_num_iter=SNAKE_MAX_ITER,
+        boundary_condition="periodic",
+    )
+
+
 def segmentar_disco_snake(
     r_limpio: np.ndarray, centro_roi: tuple[int, int]
 ) -> dict:
     """Segmenta el disco entero mediante relleno FOV + recentrado validado + Snake (w=-12)."""
     alto, ancho = r_limpio.shape
 
-    # 1. Rellenar pixeles negros del borde FOV
     r_sin_fov = rellenar_borde_fov(r_limpio)
-
-    # 2. Recentrar el circulo inicial y adaptar su radio mediante Otsu validado
     cx_d, cy_d, r_init, mask_otsu, recentrado_ok = estimar_inicializacion_disco(
         r_sin_fov, centro_roi
     )
-
-    # 3. Normalizar y suavizar para obtener el campo de bordes del Snake
-    r_norm = cv2.normalize(r_sin_fov.astype(np.float32), None, 0.0, 1.0, cv2.NORM_MINMAX)
-    r_suave = np.clip(cv2.GaussianBlur(r_norm, (0, 0), sigmaX=SNAKE_BLUR_SIGMA), 0.0, 1.0)
 
     angulos = np.linspace(0, 2 * np.pi, SNAKE_N_PUNTOS, endpoint=False)
     init = np.column_stack([
         np.clip(cy_d + r_init * np.sin(angulos), 5, alto - 6),
         np.clip(cx_d + r_init * np.cos(angulos), 5, ancho - 6),
     ])
-
-    snake = active_contour(
-        r_suave,
-        init,
-        alpha=SNAKE_ALPHA,
-        beta=SNAKE_BETA,
-        w_line=SNAKE_W_LINE,
-        w_edge=SNAKE_W_EDGE,
-        gamma=SNAKE_GAMMA,
-        max_num_iter=SNAKE_MAX_ITER,
-        boundary_condition="periodic",
-    )
+    snake = deformar_snake(r_sin_fov, init)
 
     # Rellenamos el disco entero con valor 1 (gris en escala vmin=0, vmax=2 del Ground Truth)
     mascara_disco = np.zeros((alto, ancho), dtype=np.uint8)
@@ -279,27 +284,62 @@ def ejecutar_pipeline_disco(imagen_rgb: np.ndarray) -> dict:
     }
 
 
-def main() -> None:
-    imagen_bgr = cv2.imread(str(IMAGE_PATH), cv2.IMREAD_COLOR)
-    if imagen_bgr is None:
-        raise FileNotFoundError(f"No se pudo cargar la imagen: {IMAGE_PATH}")
+def ejecutar_pipeline(imagen_rgb: np.ndarray) -> dict:
+    """Predice disco y copa y calcula el CDR vertical a partir de la imagen."""
+    disco = ejecutar_pipeline_disco(imagen_rgb)
+    copa = segmentar_copa(disco["roi_g"], disco["mascara_disco"])
+    cdr = cdr_vertical(copa["mascara_copa"], disco["mascara_disco"])
+    return {**disco, **copa, "cdr": cdr}
 
-    mascara_gt = cv2.imread(str(MASK_PATH), cv2.IMREAD_GRAYSCALE)
-    if mascara_gt is None:
-        raise FileNotFoundError(f"No se pudo cargar la mascara: {MASK_PATH}")
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Segmenta el disco y la copa en una retinografía.")
+    parser.add_argument("--imagen", type=Path, help="retinografía de entrada")
+    parser.add_argument("--mascara", type=Path, help="referencia opcional para calcular Dice e IoU")
+    args = parser.parse_args()
+    ruta_imagen = args.imagen or IMAGE_PATH
+    ruta_gt = args.mascara
+    if ruta_gt is None and args.imagen is None and MASK_PATH.is_file():
+        ruta_gt = MASK_PATH
+
+    imagen_bgr = cv2.imread(str(ruta_imagen), cv2.IMREAD_COLOR)
+    if imagen_bgr is None:
+        raise FileNotFoundError(f"No se pudo cargar la imagen: {ruta_imagen}")
 
     imagen_rgb = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2RGB)
-    res = ejecutar_pipeline_disco(imagen_rgb)
+    res = ejecutar_pipeline(imagen_rgb)
+
+    segmentacion = res["mascara_disco"] + res["mascara_copa"].astype(np.uint8)
+    titulo_resultado = "Disco y copa estimados"
+    titulo_gt = "Sin máscara de referencia"
+    roi_gt = np.zeros_like(segmentacion)
+    cdr = res["cdr"]
+    cdr_texto = f"{cdr:.3f}" if cdr is not None else "no disponible"
+    print(f"{ruta_imagen.name} | CDR vertical estimado = {cdr_texto}")
 
     x1, y1, x2, y2 = res["roi_box"]
-    roi_gt = mascara_gt[y1:y2, x1:x2]
-    dice, iou = calcular_dice_iou(res["mascara_disco"], roi_gt >= 1)
+    if ruta_gt is not None:
+        mascara_gt = cv2.imread(str(ruta_gt), cv2.IMREAD_GRAYSCALE)
+        if mascara_gt is None:
+            raise FileNotFoundError(f"No se pudo cargar la máscara: {ruta_gt}")
+        if mascara_gt.shape != imagen_rgb.shape[:2]:
+            raise ValueError(f"La máscara y la imagen tienen tamaños distintos: {ruta_gt}")
+        roi_gt = mascara_gt[y1:y2, x1:x2]
+        titulo_gt = "Máscara de referencia"
+        estimada = np.zeros_like(mascara_gt)
+        estimada[y1:y2, x1:x2] = segmentacion
+        dice_disco, iou_disco = calcular_dice_iou(estimada > 0, mascara_gt > 0)
+        dice_copa, iou_copa = calcular_dice_iou(estimada == 2, mascara_gt == 2)
+        cdr_gt = cdr_vertical(mascara_gt == 2, mascara_gt > 0)
+        print(f"Disco | Dice = {dice_disco:.3f} | IoU = {iou_disco:.3f}")
+        print(f"Copa  | Dice = {dice_copa:.3f} | IoU = {iou_copa:.3f}")
+        if cdr_gt is not None:
+            print(f"CDR vertical de referencia = {cdr_gt:.3f}")
+            if cdr is not None:
+                print(f"Error absoluto del CDR = {abs(cdr - cdr_gt):.3f}")
+        titulo_resultado += f"\nDice disco {dice_disco:.3f} · copa {dice_copa:.3f}"
 
     estado_rec = "Otsu validado" if res["recentrado_ok"] else "centro ROI (fallback)"
-    print(
-        f"{IMAGE_PATH.name} | Init: {estado_rec} (r={res['r_init']:.0f}px) | "
-        f"Disco Snake (w={SNAKE_W_LINE:.0f}) -> Dice={dice:.3f}, IoU={iou:.3f}"
-    )
 
     # Visualizaciones intermedias
     vis_otsu = cv2.cvtColor(res["mask_otsu"], cv2.COLOR_GRAY2RGB)
@@ -315,38 +355,26 @@ def main() -> None:
     cv2.polylines(r_con_snake, [pts_init], isClosed=True, color=(255, 60, 60), thickness=2)
     cv2.polylines(r_con_snake, [pts_final], isClosed=True, color=(0, 255, 0), thickness=3)
 
-    # Plot unico paso por paso (3x3) con el disco en gris y el Ground Truth al lado
-    fig, axes = plt.subplots(3, 3, figsize=(15, 14))
-    fig.suptitle(f"Pipeline paso a paso — Segmentación del disco ({IMAGE_PATH.name})", fontsize=15)
-
-    axes[0, 0].imshow(res["imagen_con_roi"])
-    axes[0, 0].set_title("1. Localización disco y ROI")
-
-    axes[0, 1].imshow(res["roi_rgb"])
-    axes[0, 1].set_title("2. ROI Original RGB")
-
-    axes[0, 2].imshow(res["roi_r"], cmap="gray")
-    axes[0, 2].set_title("3. ROI Canal R")
-
-    axes[1, 0].imshow(res["mascara_venas"], cmap="gray")
-    axes[1, 0].set_title(f"4. Máscara de venas (Black-Hat G, k={K_BLACKHAT})")
-
-    axes[1, 1].imshow(res["r_sin_fov"], cmap="gray")
-    axes[1, 1].set_title(f"5. Canal R limpio (k={K_CLOSE}) + relleno FOV")
-
-    axes[1, 2].imshow(vis_otsu)
-    axes[1, 2].set_title(f"6. Inicialización ({estado_rec}, r={res['r_init']:.0f}px)")
-
-    axes[2, 0].imshow(r_con_snake)
-    axes[2, 0].set_title(f"7. Snake Fuera (w={SNAKE_W_LINE:.0f}, rojo→verde)")
-
-    axes[2, 1].imshow(res["mascara_disco"], cmap="gray", vmin=0, vmax=2)
-    axes[2, 1].set_title(f"8. Disco en gris (Dice={dice:.3f}, IoU={iou:.3f})")
-
-    axes[2, 2].imshow(roi_gt, cmap="gray", vmin=0, vmax=2)
-    axes[2, 2].set_title(f"9. Mask real ({MASK_PATH.name} - Ground Truth)")
-
-    for ax in axes.flat:
+    umbral = res["umbral_copa"] if res["umbral_copa"] is not None else "—"
+    paneles = (
+        ("Localización y ROI", res["imagen_con_roi"], {}),
+        ("ROI original", res["roi_rgb"], {}),
+        ("Canal rojo", res["roi_r"], {}),
+        ("Máscara de venas", res["mascara_venas"], {}),
+        ("Rojo limpio y relleno del FOV", res["r_sin_fov"], {}),
+        (f"Inicialización del disco\n{estado_rec}, r={res['r_init']:.0f}px", vis_otsu, {}),
+        ("Snake del disco", r_con_snake, {}),
+        ("Verde con cierre", res["verde_cerrado"], {}),
+        (f"Copa por Otsu · umbral {umbral}", res["copa_otsu"], {}),
+        ("Copa trasladada al centro del disco", res["copa_recentrada"], {}),
+        (titulo_resultado, segmentacion, {"vmin": 0, "vmax": 2}),
+        (titulo_gt, roi_gt, {"vmin": 0, "vmax": 2}),
+    )
+    fig, axes = plt.subplots(3, 4, figsize=(16, 11))
+    fig.suptitle(f"{ruta_imagen.name} · Disco óptico y copa · CDR {cdr_texto}", fontsize=15)
+    for ax, (titulo, imagen, opciones) in zip(axes.flat, paneles):
+        ax.imshow(imagen, cmap="gray", **opciones)
+        ax.set_title(titulo)
         ax.axis("off")
 
     plt.tight_layout(rect=[0, 0, 1, 0.96])
