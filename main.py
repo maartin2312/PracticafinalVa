@@ -4,7 +4,7 @@
 3. Limpieza selectiva de venas en R (cierre morfologico k=41) y relleno del borde negro FOV.
 4. Recentrado y radio inicial adaptativo mediante Otsu morfologico con validacion anatomica.
 5. Segmentación del disco mediante snake exterior.
-6. Segmentación de la copa mediante Otsu en verde, recentrado y ajuste elíptico.
+6. Segmentación de la copa mediante limpieza de vasos en verde y snake expansivo.
 
 Uso:
     python main.py
@@ -18,7 +18,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from skimage.segmentation import active_contour
 
-from segmentacion_copa import cdr_vertical, segmentar_copa
+from segmentacion_copa import cdr_vertical, segmentar_copa, segmentar_copa_snake
 
 
 # --- Parametros ajustables ---
@@ -284,10 +284,13 @@ def ejecutar_pipeline_disco(imagen_rgb: np.ndarray) -> dict:
     }
 
 
-def ejecutar_pipeline(imagen_rgb: np.ndarray) -> dict:
+def ejecutar_pipeline(imagen_rgb: np.ndarray, *, copa_elipse: bool = False) -> dict:
     """Predice disco y copa y calcula el CDR vertical a partir de la imagen."""
     disco = ejecutar_pipeline_disco(imagen_rgb)
-    copa = segmentar_copa(disco["roi_g"], disco["mascara_disco"])
+    if copa_elipse:
+        copa = segmentar_copa(disco["roi_g"], disco["mascara_disco"])
+    else:
+        copa = segmentar_copa_snake(disco["roi_g"], disco["mascara_disco"], disco["mascara_venas"])
     cdr = cdr_vertical(copa["mascara_copa"], disco["mascara_disco"])
     return {**disco, **copa, "cdr": cdr}
 
@@ -296,6 +299,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Segmenta el disco y la copa en una retinografía.")
     parser.add_argument("--imagen", type=Path, help="retinografía de entrada")
     parser.add_argument("--mascara", type=Path, help="referencia opcional para calcular Dice e IoU")
+    parser.add_argument("--copa-elipse", action="store_true", help="usa la alternativa de Otsu y elipse")
     args = parser.parse_args()
     ruta_imagen = args.imagen or IMAGE_PATH
     ruta_gt = args.mascara
@@ -307,7 +311,7 @@ def main() -> None:
         raise FileNotFoundError(f"No se pudo cargar la imagen: {ruta_imagen}")
 
     imagen_rgb = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2RGB)
-    res = ejecutar_pipeline(imagen_rgb)
+    res = ejecutar_pipeline(imagen_rgb, copa_elipse=args.copa_elipse)
 
     segmentacion = res["mascara_disco"] + res["mascara_copa"].astype(np.uint8)
     titulo_resultado = "Disco y copa estimados"
@@ -315,7 +319,8 @@ def main() -> None:
     roi_gt = np.zeros_like(segmentacion)
     cdr = res["cdr"]
     cdr_texto = f"{cdr:.3f}" if cdr is not None else "no disponible"
-    print(f"{ruta_imagen.name} | CDR vertical estimado = {cdr_texto}")
+    metodo_copa = "Otsu y elipse" if args.copa_elipse else "Snake expansivo"
+    print(f"{ruta_imagen.name} | {metodo_copa} | CDR vertical estimado = {cdr_texto}")
 
     x1, y1, x2, y2 = res["roi_box"]
     if ruta_gt is not None:
@@ -355,8 +360,7 @@ def main() -> None:
     cv2.polylines(r_con_snake, [pts_init], isClosed=True, color=(255, 60, 60), thickness=2)
     cv2.polylines(r_con_snake, [pts_final], isClosed=True, color=(0, 255, 0), thickness=3)
 
-    umbral = res["umbral_copa"] if res["umbral_copa"] is not None else "—"
-    paneles = (
+    paneles_disco = (
         ("Localización y ROI", res["imagen_con_roi"], {}),
         ("ROI original", res["roi_rgb"], {}),
         ("Canal rojo", res["roi_r"], {}),
@@ -364,13 +368,41 @@ def main() -> None:
         ("Rojo limpio y relleno del FOV", res["r_sin_fov"], {}),
         (f"Inicialización del disco\n{estado_rec}, r={res['r_init']:.0f}px", vis_otsu, {}),
         ("Snake del disco", r_con_snake, {}),
-        ("Verde con cierre", res["verde_cerrado"], {}),
-        (f"Copa por Otsu · umbral {umbral}", res["copa_otsu"], {}),
-        ("Copa trasladada al centro del disco", res["copa_recentrada"], {}),
+    )
+    if args.copa_elipse:
+        umbral = res["umbral_copa"] if res["umbral_copa"] is not None else "—"
+        paneles_copa = (
+            ("Verde con cierre", res["verde_cerrado"], {}),
+            (f"Copa por Otsu · umbral {umbral}", res["copa_otsu"], {}),
+            ("Copa trasladada al centro del disco", res["copa_recentrada"], {}),
+        )
+    else:
+        verde_disco = np.where(res["mascara_disco"] > 0, res["roi_g"], 0)
+        semilla_copa = cv2.cvtColor(res["mask_otsu_copa"], cv2.COLOR_GRAY2RGB)
+        copa_con_venas = cv2.cvtColor(res["g_en_disco"], cv2.COLOR_GRAY2RGB)
+        copa_con_venas[res["venas_en_disco"]] = (220, 55, 55)
+        contornos_rgb = res["roi_rgb"].copy()
+        cv2.polylines(contornos_rgb, [pts_final], True, (0, 255, 0), 3)
+        if res["snake_copa"].size:
+            pts_semilla = np.rint(res["init_copa"][:, ::-1]).astype(np.int32)
+            pts_copa = np.rint(res["snake_copa"][:, ::-1]).astype(np.int32)
+            cv2.polylines(semilla_copa, [pts_semilla], True, (255, 60, 60), 2)
+            cv2.polylines(copa_con_venas, [pts_copa], True, (0, 255, 255), 3)
+            cv2.polylines(contornos_rgb, [pts_copa], True, (0, 255, 255), 3)
+        paneles_copa = (
+            ("Verde dentro del disco", verde_disco, {}),
+            ("Verde con relleno de vasos y cierre", res["g_en_disco"], {}),
+            ("Brillo y distancia al borde", res["mapa_copa"], {}),
+            ("Otsu y semilla de la copa", semilla_copa, {}),
+            ("Snake de la copa sobre los vasos", copa_con_venas, {}),
+            ("Contornos del disco y la copa", contornos_rgb, {}),
+        )
+    paneles = paneles_disco + paneles_copa + (
         (titulo_resultado, segmentacion, {"vmin": 0, "vmax": 2}),
         (titulo_gt, roi_gt, {"vmin": 0, "vmax": 2}),
     )
-    fig, axes = plt.subplots(3, 4, figsize=(16, 11))
+    columnas = len(paneles) // 3
+    fig, axes = plt.subplots(3, columnas, figsize=(4 * columnas, 11))
     fig.suptitle(f"{ruta_imagen.name} · Disco óptico y copa · CDR {cdr_texto}", fontsize=15)
     for ax, (titulo, imagen, opciones) in zip(axes.flat, paneles):
         ax.imshow(imagen, cmap="gray", **opciones)
