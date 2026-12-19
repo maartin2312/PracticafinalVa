@@ -8,7 +8,6 @@ from scipy.interpolate import RectBivariateSpline
 # Parámetros de la variante de snake expansivo.
 COPA_VENA_AREA_MIN = 120
 COPA_VENA_DILATE_K = 5
-COPA_INPAINT_RADIO = 9
 COPA_K_CLOSE = 55
 COPA_PESO_DIST = 0.35
 COPA_SNAKE_PUNTOS = 80
@@ -118,33 +117,14 @@ def preparar_venas_en_disco(
     k_dil = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE, (COPA_VENA_DILATE_K, COPA_VENA_DILATE_K)
     )
-    return cv2.dilate(limpia, k_dil) > 0
-
-
-def inpaint_venas_en_disco(
-    roi_g: np.ndarray, venas_bool: np.ndarray, disc_bool: np.ndarray
-) -> np.ndarray:
-    """Rellena las venas en el canal G mediante inpainting recortado a la caja del disco."""
-    ys, xs = np.where(disc_bool)
-    if ys.size == 0 or not np.any(venas_bool):
-        return roi_g.copy()
-    y1, y2 = max(0, int(ys.min()) - 15), min(roi_g.shape[0], int(ys.max()) + 16)
-    x1, x2 = max(0, int(xs.min()) - 15), min(roi_g.shape[1], int(xs.max()) + 16)
-
-    sub_g = roi_g[y1:y2, x1:x2]
-    sub_mask = venas_bool[y1:y2, x1:x2].astype(np.uint8) * 255
-    salida = roi_g.copy()
-    salida[y1:y2, x1:x2] = cv2.inpaint(
-        sub_g, sub_mask, inpaintRadius=COPA_INPAINT_RADIO, flags=cv2.INPAINT_TELEA
-    )
-    return salida
+    return (cv2.dilate(limpia, k_dil) > 0) & disc_bool
 
 
 def segmentar_copa_snake(
     roi_g: np.ndarray, mascara_disco: np.ndarray, mascara_venas: np.ndarray
 ) -> dict:
     """Segmenta la copa optica paso a paso DENTRO de la mascara del disco ya calculada:
-    1. Filtrado de la mascara de venas en el disco, inpainting y cierre morfologico en G.
+    1. Filtrado de la máscara de venas y cierre morfológico selectivo en G.
     2. Normalizacion interna y combinacion con distancia al borde del disco.
     3. Otsu dentro del disco para hallar la zona mas brillante y lanzar la semilla.
     4. Snake expansivo con cruce de venas restringido al interior del disco.
@@ -166,12 +146,11 @@ def segmentar_copa_snake(
             "mascara_copa": vacia,
         }
 
-    # Paso 1: Limpiar venas reales en el disco (inpainting + cierre morfologico) y recortar al disco
+    # Paso 1: Aplicar el cierre solo en los píxeles marcados como vasos.
     venas_en_disco = preparar_venas_en_disco(mascara_venas, disc_bool)
-    g_inpaint = inpaint_venas_en_disco(roi_g, venas_en_disco, disc_bool)
-
     k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (COPA_K_CLOSE, COPA_K_CLOSE))
-    g_limpio = cv2.morphologyEx(g_inpaint, cv2.MORPH_CLOSE, k_close)
+    g_cerrado = cv2.morphologyEx(roi_g, cv2.MORPH_CLOSE, k_close)
+    g_limpio = np.where(venas_en_disco, g_cerrado, roi_g)
     g_suave = cv2.GaussianBlur(g_limpio, (15, 15), sigmaX=4)
 
     g_en_disco = np.zeros_like(g_suave)

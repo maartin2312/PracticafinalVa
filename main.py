@@ -391,7 +391,7 @@ def main() -> None:
             cv2.polylines(contornos_rgb, [pts_copa], True, (0, 255, 255), 3)
         paneles_copa = (
             ("Verde dentro del disco", verde_disco, {}),
-            ("Verde con relleno de vasos y cierre", res["g_en_disco"], {}),
+            ("Verde con cierre selectivo de vasos", res["g_en_disco"], {}),
             ("Brillo y distancia al borde", res["mapa_copa"], {}),
             ("Otsu y semilla de la copa", semilla_copa, {}),
             ("Snake de la copa sobre los vasos", copa_con_venas, {}),
